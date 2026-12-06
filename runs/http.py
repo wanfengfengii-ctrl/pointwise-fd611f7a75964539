@@ -9,17 +9,35 @@ from runs.storage import BusinessError
 from tables.validation import InvalidKeyTable
 
 
-_POST_FIELDS = {
-    '/preview': ('definitions', 'events'),
-    '/freeze': ('definitions',),
-    '/open': ('run_id', 'edition_id'),
-    '/keys': ('run_id', 'events'),
-    '/change': ('run_id', 'request_id', 'target_edition_id'),
-    '/seal': ('run_id', 'request_id'),
+class RouteSpec:
+    __slots__ = ('method', 'fields', 'optional')
+
+    def __init__(self, method: str, fields: tuple[str, ...],
+                 optional: tuple[str, ...] = ()):
+        self.method = method
+        self.fields = fields
+        self.optional = optional
+
+
+_POST_ROUTES = {
+    '/preview': RouteSpec('preview', ('definitions', 'events')),
+    '/freeze': RouteSpec('freeze', ('definitions',)),
+    '/open': RouteSpec('open', ('run_id', 'edition_id'), ('join_enabled',)),
+    '/keys': RouteSpec('keys', ('run_id', 'events')),
+    '/change': RouteSpec('change', ('run_id', 'request_id', 'target_edition_id')),
+    '/seal': RouteSpec('seal', ('run_id', 'request_id')),
+    '/join': RouteSpec('join', ('request_id', 'source_run_id', 'source_event_id',
+                                'target_run_id', 'target_event_id')),
+    '/join/handoff': RouteSpec('join_handoff', (
+        'request_id', 'source_run_id', 'source_event_id', 'source_key',
+        'target_run_id', 'target_event_id')),
 }
-_GET_FIELDS = {
-    '/status': ('run_id', 'request_id'),
-    '/book': ('book_id',),
+
+_GET_ROUTES = {
+    '/status': RouteSpec('status', ('run_id', 'request_id')),
+    '/book': RouteSpec('book', ('book_id',)),
+    '/join': RouteSpec('join_query',
+                      ('source_run_id', 'target_run_id', 'request_id')),
 }
 
 
@@ -64,16 +82,21 @@ class CueRequestHandler(BaseHTTPRequestHandler):
             url = urlsplit(self.path)
         except ValueError as error:
             raise BusinessError('invalid_request', 'invalid request target') from error
-        routes = _POST_FIELDS if post else _GET_FIELDS
-        fields = routes.get(url.path)
-        if fields is None:
+        routes = _POST_ROUTES if post else _GET_ROUTES
+        spec = routes.get(url.path)
+        if spec is None:
             raise BusinessError('unknown_route', 'no such endpoint for this HTTP method', 404)
         if post and url.query:
             raise BusinessError('invalid_request', 'send POST arguments in the JSON body')
         payload = self._read_body() if post else self._read_query(url.path, url.query)
-        if not isinstance(payload, dict) or payload.keys() != set(fields):
-            raise BusinessError('invalid_request', 'expected fields ' + ', '.join(fields))
-        method = getattr(self.server.cue_service, url.path[1:])
+        allowed = set(spec.fields) | set(spec.optional)
+        if (not isinstance(payload, dict) or set(payload) - allowed
+                or not set(spec.fields) <= set(payload)):
+            raise BusinessError(
+                'invalid_request',
+                'expected fields ' + ', '.join(spec.fields)
+                + ((' with optional ' + ', '.join(spec.optional)) if spec.optional else ''))
+        method = getattr(self.server.cue_service, spec.method)
         return method(**payload)
 
     def _handle(self, *, post: bool) -> None:

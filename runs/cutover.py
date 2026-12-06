@@ -54,6 +54,9 @@ def request_change(connection: sqlite3.Connection, run_id: str, request_id: str,
                    target_edition_id: int, *, waiting: bool,
                    last_key_id: str | None) -> ChangeRequest:
     run = read_run(connection, run_id)
+    if run.join_enabled:
+        raise BusinessError('change_conflict',
+                            'pilot join rounds keep their frozen key table; /change is disabled', 409)
     previous = read_change(connection, run_id, request_id)
     if previous is not None:
         if target_edition_id != previous.target_edition_id:

@@ -3,6 +3,7 @@ import json
 import sqlite3
 
 from input.sequence import KeyEvent
+from runs.lifecycle import ensure_column
 
 
 @dataclass(frozen=True)
@@ -28,9 +29,11 @@ def initialize_call_records(connection: sqlite3.Connection) -> None:
             prompt TEXT NOT NULL,
             edition_id INTEGER NOT NULL REFERENCES editions,
             event_ids TEXT NOT NULL,
+            origins TEXT,
             PRIMARY KEY (run_id, call_no)
         )
     ''')
+    ensure_column(connection, 'actual_calls', 'origins', 'TEXT')
     connection.execute('''
         CREATE TABLE IF NOT EXISTS unrecognized_keys (
             run_id TEXT NOT NULL,
@@ -48,16 +51,28 @@ def _decode_call(row: sqlite3.Row) -> ActualCall:
 
 
 def append_call(connection: sqlite3.Connection, run_id: str, edition_id: int,
-                prompt: str, event_ids: tuple[str, ...]) -> ActualCall:
+                prompt: str, event_ids: tuple[str, ...],
+                origins: tuple[dict, ...] | None = None) -> ActualCall:
     row = connection.execute('''
         SELECT COALESCE(MAX(call_no), 0) + 1 AS next_number FROM actual_calls WHERE run_id = ?
     ''', (run_id,)).fetchone()
     number = row['next_number']
     connection.execute('''
-        INSERT INTO actual_calls (run_id, call_no, prompt, edition_id, event_ids)
-        VALUES (?, ?, ?, ?, ?)
-    ''', (run_id, number, prompt, edition_id, json.dumps(event_ids)))
+        INSERT INTO actual_calls (run_id, call_no, prompt, edition_id, event_ids, origins)
+        VALUES (?, ?, ?, ?, ?, ?)
+    ''', (run_id, number, prompt, edition_id, json.dumps(event_ids),
+          json.dumps(origins, ensure_ascii=False) if origins is not None else None))
     return ActualCall(number, prompt, edition_id, event_ids)
+
+
+def read_call_origins(connection: sqlite3.Connection, run_id: str,
+                      call_no: int) -> tuple[dict, ...]:
+    row = connection.execute(
+        'SELECT origins FROM actual_calls WHERE run_id = ? AND call_no = ?',
+        (run_id, call_no)).fetchone()
+    if row is None or not row['origins']:
+        return ()
+    return tuple(json.loads(row['origins']))
 
 
 def append_unrecognized(connection: sqlite3.Connection, run_id: str, edition_id: int,

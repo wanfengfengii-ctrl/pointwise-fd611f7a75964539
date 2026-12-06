@@ -4,6 +4,7 @@ from typing import Callable
 
 from input.receipts import EventReceipt, read_event_receipt, save_event_receipt
 from input.sequence import KeyEvent, append_event, find_event
+from join.records import batch_held_by_pending_join
 from runs.lifecycle import read_run
 from runs.storage import BusinessError, require_text
 
@@ -30,6 +31,16 @@ def submit_events(connection: sqlite3.Connection, run_id: str, events: object,
     run = read_run(connection, run_id)
     if not isinstance(events, list):
         raise BusinessError('invalid_request', 'events must be an array')
+
+    # Validate every event shape first so malformed batches keep their 400
+    # even when a join hold is active.
+    for raw in events:
+        _parse_event(raw)
+
+    # While a cross-station join is unresolved for this round, a batch that
+    # introduces any new event is held wholesale (HTTP 202); pure same-number
+    # replays fall through and keep returning their first receipts.
+    batch_held_by_pending_join(connection, run_id, events)
 
     receipts = []
     for raw in events:

@@ -1,8 +1,8 @@
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 import json
 import sqlite3
 
-from close.entries import BookEntry
+from close.entries import BookEntry, entry_as_dict
 
 
 @dataclass(frozen=True)
@@ -25,8 +25,11 @@ def initialize_books(connection: sqlite3.Connection) -> None:
 
 
 def _decode_book(row: sqlite3.Row) -> RunBook:
-    entries = tuple(BookEntry(entry['call_no'], entry['prompt'], entry['edition_id'],
-                              tuple(entry['event_ids'])) for entry in json.loads(row['entries']))
+    entries = tuple(
+        BookEntry(entry['call_no'], entry['prompt'], entry['edition_id'],
+                  tuple(entry['event_ids']),
+                  tuple(entry.get('origins') or ()))
+        for entry in json.loads(row['entries']))
     return RunBook(row['book_id'], row['run_id'], row['request_id'], entries)
 
 
@@ -34,7 +37,8 @@ def save_book(connection: sqlite3.Connection, run_id: str, request_id: str,
               entries: tuple[BookEntry, ...]) -> RunBook:
     cursor = connection.execute('''
         INSERT INTO run_books (run_id, request_id, entries) VALUES (?, ?, ?)
-    ''', (run_id, request_id, json.dumps([asdict(entry) for entry in entries])))
+    ''', (run_id, request_id,
+          json.dumps([entry_as_dict(entry) for entry in entries], ensure_ascii=False)))
     return RunBook(cursor.lastrowid, run_id, request_id, entries)
 
 
