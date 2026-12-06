@@ -1,0 +1,122 @@
+import argparse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+from runs.service import CueService, initialize_store
+from runs.storage import BusinessError
+from tables.validation import InvalidKeyTable
+
+
+_POST_FIELDS = {
+    '/preview': ('definitions', 'events'),
+    '/freeze': ('definitions',),
+    '/open': ('run_id', 'edition_id'),
+    '/keys': ('run_id', 'events'),
+    '/change': ('run_id', 'request_id', 'target_edition_id'),
+    '/seal': ('run_id', 'request_id'),
+}
+_GET_FIELDS = {
+    '/status': ('run_id', 'request_id'),
+    '/book': ('book_id',),
+}
+
+
+class CueRequestHandler(BaseHTTPRequestHandler):
+    def _send_json(self, status: int, response: dict) -> None:
+        body = json.dumps(response, ensure_ascii=False).encode('utf-8')
+        self.send_response(status)
+        self.send_header('Content-Type', 'application/json; charset=utf-8')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _read_body(self) -> dict:
+        lengths = self.headers.get_all('Content-Length', [])
+        if len(lengths) != 1 or self.headers.get('Transfer-Encoding') is not None:
+            raise BusinessError('invalid_request', 'expected one Content-Length for the JSON body')
+        try:
+            length = int(lengths[0])
+            if length < 0:
+                raise ValueError('negative length')
+            return json.loads(self.rfile.read(length).decode('utf-8'))
+        except (ValueError, OverflowError, RecursionError) as error:
+            raise BusinessError('invalid_request', 'invalid UTF-8 JSON body') from error
+
+    def _read_query(self, path: str, query: str) -> dict:
+        try:
+            values = parse_qs(query, keep_blank_values=True, strict_parsing=True, errors='strict')
+            if any(len(items) != 1 for items in values.values()):
+                raise ValueError('repeated query field')
+            fields = {name: items[0] for name, items in values.items()}
+            if path == '/book' and 'book_id' in fields:
+                book_id = fields['book_id']
+                if not book_id.isascii() or not book_id.isdecimal() or len(book_id) > 19:
+                    raise ValueError('invalid book_id')
+                fields['book_id'] = int(book_id)
+            return fields
+        except ValueError as error:
+            raise BusinessError('invalid_request', 'invalid query parameters') from error
+
+    def _route(self, *, post: bool) -> dict:
+        try:
+            url = urlsplit(self.path)
+        except ValueError as error:
+            raise BusinessError('invalid_request', 'invalid request target') from error
+        routes = _POST_FIELDS if post else _GET_FIELDS
+        fields = routes.get(url.path)
+        if fields is None:
+            raise BusinessError('unknown_route', 'no such endpoint for this HTTP method', 404)
+        if post and url.query:
+            raise BusinessError('invalid_request', 'send POST arguments in the JSON body')
+        payload = self._read_body() if post else self._read_query(url.path, url.query)
+        if not isinstance(payload, dict) or payload.keys() != set(fields):
+            raise BusinessError('invalid_request', 'expected fields ' + ', '.join(fields))
+        method = getattr(self.server.cue_service, url.path[1:])
+        return method(**payload)
+
+    def _handle(self, *, post: bool) -> None:
+        try:
+            response = self._route(post=post)
+        except InvalidKeyTable as error:
+            self._send_json(400, {'error': 'invalid_table', 'message': str(error)})
+        except BusinessError as error:
+            self._send_json(error.status, {'error': error.code, 'message': str(error)})
+        else:
+            self._send_json(200, response)
+
+    def do_POST(self) -> None:
+        self._handle(post=True)
+
+    def do_GET(self) -> None:
+        self._handle(post=False)
+
+
+def serve(path: str | Path, port: int = 8765) -> ThreadingHTTPServer:
+    initialize_store(path)
+    server = ThreadingHTTPServer(('127.0.0.1', port), CueRequestHandler)
+    server.cue_service = CueService(path)
+    return server
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description='Loopback rehearsal cue service')
+    parser.add_argument('--db', type=Path, required=True)
+    parser.add_argument('--port', type=int, default=8765)
+    parser.add_argument('--init-only', action='store_true')
+    args = parser.parse_args(argv)
+    if args.init_only:
+        initialize_store(args.db)
+        return 0
+    with serve(args.db, args.port) as server:
+        print(f'Listening at http://127.0.0.1:{server.server_port}', flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            return 0
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
